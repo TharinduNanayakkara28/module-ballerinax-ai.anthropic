@@ -81,24 +81,42 @@ public type ConnectionConfig record {|
 # Models types for Anthropic
 @display {label: "Anthropic Model Names"}
 public enum ANTHROPIC_MODEL_NAMES {
+    # # Deprecated
+    # Deprecated by Anthropic, retiring on November 30, 2026.
+    # See https://platform.claude.com/docs/en/about-claude/model-deprecations
+    @deprecated
     CLAUDE_SONNET_4_5 = "claude-sonnet-4-5",
+    # # Deprecated
+    # Deprecated by Anthropic, retiring on November 30, 2026.
+    # See https://platform.claude.com/docs/en/about-claude/model-deprecations
+    @deprecated
     CLAUDE_SONNET_4_5_20250929 = "claude-sonnet-4-5-20250929",
     CLAUDE_HAIKU_4_5 = "claude-haiku-4-5",
     CLAUDE_HAIKU_4_5_20251001 = "claude-haiku-4-5-20251001",
     CLAUDE_OPUS_4_5 = "claude-opus-4-5",
     CLAUDE_OPUS_4_5_20251101 = "claude-opus-4-5-20251101",
     CLAUDE_OPUS_4_6 = "claude-opus-4-6",
+    CLAUDE_OPUS_4_7 = "claude-opus-4-7",
+    CLAUDE_OPUS_4_8 = "claude-opus-4-8",
     CLAUDE_SONNET_4_6 = "claude-sonnet-4-6",
-    CLAUDE_OPUS_4_1_20250805 = "claude-opus-4-1-20250805",
-    CLAUDE_OPUS_4_20250514 = "claude-opus-4-20250514",
-    CLAUDE_SONNET_4_20250514 = "claude-sonnet-4-20250514",
-    CLAUDE_3_7_SONNET_20250219 = "claude-3-7-sonnet-20250219",
-    CLAUDE_3_5_HAIKU_20241022 = "claude-3-5-haiku-20241022",
-    CLAUDE_3_5_SONNET_20241022 = "claude-3-5-sonnet-20241022",
-    CLAUDE_3_5_SONNET_20240620 = "claude-3-5-sonnet-20240620",
-    CLAUDE_3_OPUS_20240229 = "claude-3-opus-20240229",
-    CLAUDE_3_SONNET_20240229 = "claude-3-sonnet-20240229",
-    CLAUDE_3_HAIKU_20240307 = "claude-3-haiku-20240307"
+    CLAUDE_HAIKU_5_5 = "claude-haiku-5-5",
+    CLAUDE_SONNET_5 = "claude-sonnet-5",
+    CLAUDE_SONNET_5_5 = "claude-sonnet-5-5",
+    CLAUDE_OPUS_5 = "claude-opus-5",
+    CLAUDE_OPUS_5_5 = "claude-opus-5-5",
+    CLAUDE_FABLE_5 = "claude-fable-5",
+    CLAUDE_FABLE_5_1 = "claude-fable-5-1"
+}
+
+# Anthropic API versions, sent in the `anthropic-version` request header.
+# See https://platform.claude.com/docs/en/api/versioning
+@display {label: "Anthropic API Version"}
+public enum ANTHROPIC_API_VERSIONS {
+    # The long-standing API version. The default.
+    API_VERSION_2023_06_01 = "2023-06-01",
+    # Rejects `temperature` on every model, so the connector does not send it on this version.
+    # See https://platform.claude.com/docs/en/api/migration-2026-10-21
+    API_VERSION_2026_10_21 = "2026-10-21"
 }
 
 # Extended thinking (reasoning) configuration for Anthropic models. Exactly one of the
@@ -138,7 +156,32 @@ public type DisabledThinking record {|
 type AnthropicMessage record {|
     # Role of the participant in the conversation (e.g., "user" or "assistant")
     string role;
-    # The message content
+    # The message content, either plain text or a list of content blocks
+    string|MessageContentPart[] content;
+|};
+
+# Content block in an Anthropic API request message
+type MessageContentPart TextContentPart|ToolUseContentPart|ToolResultContentPart;
+
+# Tool use content block representing a tool call made by the model
+type ToolUseContentPart record {|
+    # The type of content
+    readonly string 'type = "tool_use";
+    # Unique identifier of the tool use
+    string id;
+    # Name of the tool being used
+    string name;
+    # Input parameters for the tool
+    map<json> input;
+|};
+
+# Tool result content block containing the output of a tool call
+type ToolResultContentPart record {|
+    # The type of content
+    readonly string 'type = "tool_result";
+    # Identifier of the tool use this result corresponds to
+    string tool_use_id;
+    # Output of the tool
     string content;
 |};
 

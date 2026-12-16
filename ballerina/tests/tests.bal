@@ -27,16 +27,18 @@ const RUNTIME_SCHEMA_NOT_SUPPORTED_ERROR_MESSAGE = "Runtime schema generation is
 
 const STREAM_EDGE_SERVICE_URL = "http://localhost:9092/streamedge";
 
-final ModelProvider claudeProvider = check new (API_KEY, CLAUDE_3_7_SONNET_20250219, SERVICE_URL);
-final ModelProvider streamProvider = check new (API_KEY, CLAUDE_3_7_SONNET_20250219, STREAM_TEST_SERVICE_URL);
-final ModelProvider textOnlyStreamProvider = check new (API_KEY, CLAUDE_3_7_SONNET_20250219, STREAM_TEXT_ONLY_SERVICE_URL);
-final ModelProvider unreachableStreamProvider = check new (API_KEY, CLAUDE_3_7_SONNET_20250219, STREAM_UNREACHABLE_SERVICE_URL);
+final ModelProvider claudeProvider = check new (API_KEY, CLAUDE_SONNET_4_6, SERVICE_URL);
+final ModelProvider streamProvider = check new (API_KEY, CLAUDE_SONNET_4_6, STREAM_TEST_SERVICE_URL);
+final ModelProvider textOnlyStreamProvider = check new (API_KEY, CLAUDE_SONNET_4_6, STREAM_TEXT_ONLY_SERVICE_URL);
+final ModelProvider unreachableStreamProvider = check new (API_KEY, CLAUDE_SONNET_4_6, STREAM_UNREACHABLE_SERVICE_URL);
 final ModelProvider errorEventProvider =
     check new (API_KEY, CLAUDE_SONNET_4_5, STREAM_EDGE_SERVICE_URL + "/errorevent");
 final ModelProvider truncatedProvider =
     check new (API_KEY, CLAUDE_SONNET_4_5, STREAM_EDGE_SERVICE_URL + "/truncated");
 final ModelProvider malformedProvider =
     check new (API_KEY, CLAUDE_SONNET_4_5, STREAM_EDGE_SERVICE_URL + "/malformed");
+final ModelProvider plainTextErrorProvider =
+    check new (API_KEY, CLAUDE_SONNET_4_5, STREAM_EDGE_SERVICE_URL + "/plaintexterror");
 final ModelProvider partialUsageProvider =
     check new (API_KEY, CLAUDE_SONNET_4_5, STREAM_EDGE_SERVICE_URL + "/partialusage");
 
@@ -549,15 +551,26 @@ function testThinkingConfigAppliesToChatAsStream() returns error? {
             "'temperature' must be omitted while extended thinking is active");
 }
 
-// Without a thinking config the provider must keep sending `temperature` as before.
+// Without a thinking config the provider must send a configured `temperature` as before.
 @test:Config
 function testTemperatureSentWhenThinkingIsOff() returns error? {
+    ModelProvider temperatureProvider = check new (API_KEY, CLAUDE_SONNET_4_6, STREAM_TEST_SERVICE_URL, temperature = 0.7d);
     stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
-        check streamProvider->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+        check temperatureProvider->chatAsStream([{role: ai:USER, content: "Say hello"}]);
     check chunkStream.close();
     map<json> payload = check getCapturedPayload("streamtest").ensureType();
     test:assertFalse(payload.hasKey("thinking"), "No thinking block must be sent when unconfigured");
     test:assertEquals(payload["temperature"], 0.7d);
+}
+
+// `temperature` is optional: when it is not configured, it must not be sent at all.
+@test:Config
+function testTemperatureOmittedWhenNotConfigured() returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check streamProvider->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    check chunkStream.close();
+    map<json> payload = check getCapturedPayload("streamtest").ensureType();
+    test:assertFalse(payload.hasKey("temperature"), "An unconfigured temperature must not be sent");
 }
 
 // Anthropic requires 1024 <= budget_tokens < max_tokens. Rejecting at construction beats an
@@ -585,13 +598,22 @@ function testThinkingBudgetMustMeetMinimum() returns error? {
     }
 }
 
-// The default maxTokens (512) cannot accommodate any legal thinking budget.
+// The thinking budget must be strictly below `maxTokens`: the smallest legal budget (1024)
+// cannot fit under a `maxTokens` of 1024.
 @test:Config
-function testThinkingRejectedWithDefaultMaxTokens() returns error? {
-    ModelProvider|ai:Error provider = new (API_KEY, CLAUDE_SONNET_4_5, SERVICE_URL,
+function testThinkingRejectedWhenMaxTokensLeavesNoRoom() returns error? {
+    ModelProvider|ai:Error provider = new (API_KEY, CLAUDE_SONNET_4_5, SERVICE_URL, maxTokens = 1024,
             thinkingConfig = <EnabledThinking>{budget_tokens: 1024});
     test:assertTrue(provider is ai:Error,
-            "The default 'maxTokens' leaves no room for a thinking budget and must be rejected");
+            "A 'maxTokens' that leaves no room for the thinking budget must be rejected");
+}
+
+// The default `maxTokens` (4096) is large enough for the smallest legal thinking budget.
+@test:Config
+function testThinkingAcceptedWithDefaultMaxTokens() returns error? {
+    ModelProvider|ai:Error provider = new (API_KEY, CLAUDE_SONNET_4_5, SERVICE_URL,
+            thinkingConfig = <EnabledThinking>{budget_tokens: 1024});
+    test:assertTrue(provider is ModelProvider, "A 1024 thinking budget fits under the default 'maxTokens'");
 }
 
 @test:Config
@@ -644,6 +666,44 @@ function testGenerateAsStreamSurfacesMalformedChunk() returns error? {
     test:assertTrue(result is error, "A malformed chunk must not be silently skipped");
     if result is error {
         test:assertTrue(result.message().includes("malformed"),
+                "Unexpected message: " + result.message());
+        // The message must show what the server sent, not just the parser's internal error name.
+        test:assertTrue(result.message().includes("{not-json"),
+                "The offending payload must be in the message: " + result.message());
+        test:assertFalse(result.message().includes("FromJsonStringError"),
+                "The parser's internal error name must not leak: " + result.message());
+    }
+}
+
+// An `error` event with a plain-text body (e.g. from a gateway) must be reported with that text,
+// not as an opaque JSON-parsing failure.
+@test:Config
+function testChatAsStreamReportsPlainTextErrorEvent() returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream =
+        check plainTextErrorProvider->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    error? result = from ai:ChatMessageChunk _ in chunkStream
+        do {
+        };
+    test:assertTrue(result is error, "A plain-text error event must surface as an error");
+    if result is error {
+        test:assertTrue(result.message().includes("error event"),
+                "Unexpected message: " + result.message());
+        test:assertTrue(result.message().includes("upstream connect error or disconnect/reset before headers"),
+                "The server's text must be in the message: " + result.message());
+        test:assertFalse(result.message().includes("FromJsonStringError"),
+                "The parser's internal error name must not leak: " + result.message());
+    }
+}
+
+@test:Config
+function testGenerateAsStreamReportsPlainTextErrorEvent() returns error? {
+    stream<string, ai:Error?> textStream = check plainTextErrorProvider->generateAsStream(`Say hello`);
+    error? result = from string _ in textStream
+        do {
+        };
+    test:assertTrue(result is error, "A plain-text error event must surface as an error");
+    if result is error {
+        test:assertTrue(result.message().includes("upstream connect error"),
                 "Unexpected message: " + result.message());
     }
 }
