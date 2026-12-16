@@ -9,12 +9,6 @@ org = "ballerinax"
 repository = "https://github.com/ballerina-platform/module-ballerinax-ai.anthropic"
 version = "1.5.0"
 
-[[dependency]]
-org = "ballerina"
-name = "ai"
-version = "1.19.0"
-repository = "local"
-
 [platform.java21]
 graalvmCompatible = true
 
