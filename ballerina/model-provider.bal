@@ -194,10 +194,11 @@ public isolated client class ModelProvider {
         };
         self.applyThinkingConfig(requestPayload);
 
+        // `applyThinkingConfig` has already decided whether `temperature` is sent: Anthropic rejects
+        // any value but 1 while extended thinking is on, so the span records it only when it was sent.
         decimal? temperature = self.temperature;
-        if temperature is decimal {
+        if temperature is decimal && self.thinkingConfig !is EnabledThinking|AdaptiveThinking {
             span.addTemperature(temperature);
-            requestPayload["temperature"] = temperature;
         }
 
         if stop is string {

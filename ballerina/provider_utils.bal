@@ -325,7 +325,10 @@ isolated function generateLlmResponse(http:Client anthropicClient, AuthProvider 
 
     map<json>[] messages = [{role: ai:USER, "content": chatContent}];
     span.addInputMessages(messages);
-    boolean isForcedToolChoiceSupported = FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS.indexOf(modelType) is ();
+    // Anthropic also rejects a forced `tool_choice` while extended thinking is on: only `auto` and `none` are
+    // allowed. `generate` then lets the model choose the `getResults` tool, as it does for the models above.
+    boolean isForcedToolChoiceSupported = FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS.indexOf(modelType) is ()
+        && thinkingConfig !is EnabledThinking|AdaptiveThinking;
     map<json> request = {
         messages,
         model: modelType,

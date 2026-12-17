@@ -529,6 +529,52 @@ function testThinkingConfigAppliesToGenerate() returns error? {
             "'temperature' must be omitted while extended thinking is active");
 }
 
+// The providers above set no `temperature`, which hides the case that matters: a configured `temperature`
+// next to `thinkingConfig`. Anthropic rejects any value but 1 while thinking is on, so it must not be sent.
+final ModelProvider thinkingWithTemperatureProvider = check new (API_KEY, CLAUDE_SONNET_4_5,
+        CONFIG_TEST_SERVICE_URL + "/plain", maxTokens = 4096, temperature = 0.5d,
+        thinkingConfig = <EnabledThinking>{budget_tokens: 2048});
+final ModelProvider noThinkingProvider = check new (API_KEY, CLAUDE_SONNET_4_5,
+        CONFIG_TEST_SERVICE_URL + "/plain", maxTokens = 4096, temperature = 0.5d);
+
+@test:Config
+function testChatDropsConfiguredTemperatureWhileThinking() returns error? {
+    ai:ChatAssistantMessage _ = check thinkingWithTemperatureProvider->chat([{role: ai:USER, content: "Say hello"}]);
+    map<json> payload = check getCapturedPayload("chat").ensureType();
+    test:assertTrue(payload.hasKey("thinking"), "The thinking block must be sent");
+    test:assertFalse(payload.hasKey("temperature"),
+            "A configured 'temperature' must not be sent with extended thinking on");
+}
+
+@test:Config
+function testGenerateDropsConfiguredTemperatureWhileThinking() returns error? {
+    string _ = check thinkingWithTemperatureProvider->generate(`Say hello`);
+    map<json> payload = check getCapturedPayload("generate").ensureType();
+    test:assertFalse(payload.hasKey("temperature"),
+            "A configured 'temperature' must not be sent with extended thinking on");
+}
+
+// Anthropic rejects a forced `tool_choice` while thinking is on, so `generate` lets the model choose the tool.
+@test:Config
+function testGenerateDoesNotForceToolChoiceWhileThinking() returns error? {
+    string _ = check thinkingProvider->generate(`Say hello`);
+    map<json> payload = check getCapturedPayload("generate").ensureType();
+    test:assertEquals(payload["tool_choice"], {'type: "auto"}, "A forced tool choice is not allowed with thinking");
+    test:assertTrue(payload.hasKey("system"), "Without a forced tool choice the instruction must say to use the tool");
+}
+
+// Without thinking, `generate` keeps forcing the tool and `chat` keeps sending the temperature.
+@test:Config
+function testNoThinkingKeepsForcedToolChoiceAndTemperature() returns error? {
+    string _ = check noThinkingProvider->generate(`Say hello`);
+    map<json> generatePayload = check getCapturedPayload("generate").ensureType();
+    test:assertEquals(generatePayload["tool_choice"], {'type: "tool", name: "getResults"});
+    test:assertEquals(generatePayload["temperature"], 0.5d);
+    ai:ChatAssistantMessage _ = check noThinkingProvider->chat([{role: ai:USER, content: "Say hello"}]);
+    map<json> chatPayload = check getCapturedPayload("chat").ensureType();
+    test:assertEquals(chatPayload["temperature"], 0.5d);
+}
+
 @test:Config
 function testThinkingConfigAppliesToChat() returns error? {
     ai:ChatAssistantMessage _ = check thinkingProvider->chat([{role: ai:USER, content: "Say hello"}]);
