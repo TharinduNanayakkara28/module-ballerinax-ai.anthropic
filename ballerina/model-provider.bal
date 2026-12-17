@@ -536,6 +536,8 @@ class AnthropicChunkIterator {
     private final observe:ChatSpan|observe:GenerateContentSpan span;
     private string? id = ();
     private boolean completed = false;
+    // Whether the underlying event stream was closed, so its connection is released exactly once.
+    private boolean released = false;
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan|observe:GenerateContentSpan span) {
         self.sseStream = sseStream;
@@ -566,6 +568,9 @@ class AnthropicChunkIterator {
             }
             if event == "message_stop" {
                 self.complete();
+                // Anthropic ends the response right after `message_stop`, but the connection is only
+                // released once the body is closed: a caller that reads to the end never calls `close()`.
+                self.releaseConnectionQuietly();
                 return ();
             }
 
@@ -607,7 +612,7 @@ class AnthropicChunkIterator {
 
     public isolated function close() returns ai:Error? {
         self.complete();
-        error? result = self.sseStream.close();
+        error? result = self.releaseConnection();
         if result is error {
             return error ai:LlmConnectionError("Error while closing the model stream", result);
         }
@@ -662,11 +667,36 @@ class AnthropicChunkIterator {
     # + err - The error that ended the stream
     # + return - The same error
     private isolated function failWith(ai:Error err) returns ai:Error {
+        self.releaseConnectionQuietly();
         if self.markCompleted() {
             return err;
         }
         closeStreamSpan(self.span, err);
         return err;
+    }
+
+    # Releases the connection when the stream is over, ignoring a failure to close: the caller has no use for
+    # it, and the stream's own outcome is what gets reported.
+    private isolated function releaseConnectionQuietly() {
+        error? result = self.releaseConnection();
+        if result is error {
+            return;
+        }
+    }
+
+    # Closes the underlying event stream, which releases its connection, once.
+    #
+    # + return - The error from closing, or `()` if it closed or was already closed
+    private isolated function releaseConnection() returns error? {
+        boolean wasReleased;
+        lock {
+            wasReleased = self.released;
+            self.released = true;
+        }
+        if wasReleased {
+            return ();
+        }
+        return self.sseStream.close();
     }
 
     # Marks the stream completed.
