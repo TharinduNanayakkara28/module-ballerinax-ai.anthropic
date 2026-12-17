@@ -711,14 +711,12 @@ class AnthropicChunkIterator {
     }
 }
 
-# Maps an Anthropic `error` streaming event onto an `ai:Error`, preserving the API's own
-# error type and message so the caller sees why generation stopped.
-#
-# + payload - The raw `error` event payload
-# + return - The corresponding `ai:Error`
 const MAX_ERROR_DATA_LENGTH = 200;
 
-// Shortens event data for use inside an error message.
+# Shortens event data for use inside an error message.
+#
+# + data - The event data
+# + return - The data, trimmed and capped at `MAX_ERROR_DATA_LENGTH` characters
 isolated function truncateForMessage(string data) returns string {
     string trimmed = data.trim();
     if trimmed.length() <= MAX_ERROR_DATA_LENGTH {
@@ -727,6 +725,11 @@ isolated function truncateForMessage(string data) returns string {
     return trimmed.substring(0, MAX_ERROR_DATA_LENGTH) + "...";
 }
 
+# Maps an Anthropic `error` streaming event onto an `ai:Error`, preserving the API's own
+# error type and message so the caller sees why generation stopped.
+#
+# + payload - The raw `error` event payload
+# + return - The corresponding `ai:Error`
 isolated function toStreamError(json payload) returns ai:Error {
     StreamError|error streamError = payload.cloneWithType();
     if streamError !is StreamError {
