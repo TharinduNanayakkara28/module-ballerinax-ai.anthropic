@@ -803,7 +803,12 @@ function testGenerateMethodWithTextChunk() returns error? {
 function invalidStreamCases() returns map<[string, string]> => {
     "message_stop that is not JSON": ["stopnotjson", "message_stop"],
     "message_stop that is not an event": ["stopnotrecord", "message_stop"],
-    "malformed message_start": ["startmalformed", "message_start"]
+    "malformed message_start": ["startmalformed", "message_start"],
+    "text_delta without text": ["textmissing", "'text'"],
+    "thinking_delta without thinking": ["thinkingmissing", "'thinking'"],
+    "input_json_delta without partial_json": ["partialjsonmissing", "'partial_json'"],
+    "tool_use without an id": ["tooluseidmissing", "'id'"],
+    "tool_use without a name": ["toolusenamemissing", "'name'"]
 };
 
 // A stream that carries a malformed event must end with an error, even when a valid

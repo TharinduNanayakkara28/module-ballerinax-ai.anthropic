@@ -508,31 +508,28 @@ isolated function toAiChunk(string event, json data, string? id) returns ai:Chat
             if block.'type != "tool_use" {
                 return ();
             }
-            ai:ToolCallChunk toolCall = {index: blockStart.index};
+            // A tool call cannot be completed without its id and name, which only this event carries.
             string? toolId = block.id;
-            if toolId is string {
-                toolCall.id = toolId;
-            }
             string? name = block.name;
-            if name is string {
-                toolCall.name = name;
+            if toolId is () || name is () {
+                return error("a 'tool_use' block must carry an 'id' and a 'name'");
             }
-            return buildChunk(id, toolCalls = [toolCall]);
+            return buildChunk(id, toolCalls = [{index: blockStart.index, id: toolId, name}]);
         }
         "content_block_delta" => {
             StreamContentBlockDelta blockDelta = check data.cloneWithType();
             StreamDelta streamDelta = blockDelta.delta;
             match streamDelta.'type {
                 "text_delta" => {
-                    return buildChunk(id, content = streamDelta.text);
+                    return buildChunk(id, content = check requiredDeltaField(streamDelta.text, "text_delta", "text"));
                 }
                 "thinking_delta" => {
-                    return buildChunk(id, reasoning = streamDelta.thinking);
+                    return buildChunk(id, reasoning = check requiredDeltaField(streamDelta.thinking, "thinking_delta", "thinking"));
                 }
                 "input_json_delta" => {
                     ai:ToolCallChunk toolCall = {
                         index: blockDelta.index,
-                        arguments: streamDelta.partial_json ?: ""
+                        arguments: check requiredDeltaField(streamDelta.partial_json, "input_json_delta", "partial_json")
                     };
                     return buildChunk(id, toolCalls = [toolCall]);
                 }
@@ -549,6 +546,20 @@ isolated function toAiChunk(string event, json data, string? id) returns ai:Chat
         }
     }
     return ();
+}
+
+# Returns a delta's required field. `StreamDelta` keeps each field optional because it covers every
+# delta type, so the field the selected type needs is checked here.
+#
+# + value - The field's value
+# + deltaType - The delta type that requires it
+# + fieldName - The field's name
+# + return - The value, or an error when the delta does not carry it
+isolated function requiredDeltaField(string? value, string deltaType, string fieldName) returns string|error {
+    if value is () {
+        return error(string `a '${deltaType}' delta must carry '${fieldName}'`);
+    }
+    return value;
 }
 
 # Builds an `ai:ChatMessageChunk`, stamping the carried message id when present. `role` is

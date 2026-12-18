@@ -463,5 +463,10 @@ service /streamtest on new http:Listener(9091) {
 final readonly & map<string> invalidStreamScenarios = {
     "stopnotjson": "{START}{TEXT}event: message_stop\ndata: {not-json\n\n",
     "stopnotrecord": "{START}{TEXT}event: message_stop\ndata: \"done\"\n\n",
-    "startmalformed": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":\"msg\"}\n\n{TEXT}{STOP}"
+    "startmalformed": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":\"msg\"}\n\n{TEXT}{STOP}",
+    "textmissing": "{START}event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\"}}\n\n{STOP}",
+    "thinkingmissing": "{START}event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\"}}\n\n{STOP}",
+    "partialjsonmissing": "{START}event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\"}}\n\n{STOP}",
+    "tooluseidmissing": "{START}event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"getWeather\",\"input\":{}}}\n\n{STOP}",
+    "toolusenamemissing": "{START}event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"input\":{}}}\n\n{STOP}"
 };
