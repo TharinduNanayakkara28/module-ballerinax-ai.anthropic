@@ -365,6 +365,23 @@ service /streamedge on new http:Listener(9092) {
             "\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n"));
     }
 
+    // Streams that look complete but carry a malformed lifecycle or content event: each must
+    // fail the stream rather than end it as a success.
+    resource function post invalid/[string scenario]/messages(map<json> payload, http:Caller caller) returns error? {
+        capturePayload("invalid/" + scenario, payload);
+        string 'start = "event: message_start\n" +
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_i\",\"type\":\"message\"," +
+            "\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[]," +
+            "\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
+        string text = "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":0," +
+            "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+        string stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        string body = invalidStreamScenarios[scenario] ?: "";
+        check caller->respond(sseResponse(
+            re `\{START\}`.replaceAll(re `\{TEXT\}`.replaceAll(re `\{STOP\}`.replaceAll(body, stop), text), 'start)));
+    }
+
     // A chunk whose `data` is not valid JSON.
     resource function post malformed/messages(map<json> payload, http:Caller caller) returns error? {
         capturePayload("malformed", payload);
@@ -440,3 +457,11 @@ service /streamtest on new http:Listener(9091) {
         check caller->respond(res);
     }
 }
+
+// Bodies for `/streamedge/invalid/{scenario}`: `{START}`, `{TEXT}` and `{STOP}` stand for a valid
+// `message_start`, text delta and `message_stop`.
+final readonly & map<string> invalidStreamScenarios = {
+    "stopnotjson": "{START}{TEXT}event: message_stop\ndata: {not-json\n\n",
+    "stopnotrecord": "{START}{TEXT}event: message_stop\ndata: \"done\"\n\n",
+    "startmalformed": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":\"msg\"}\n\n{TEXT}{STOP}"
+};

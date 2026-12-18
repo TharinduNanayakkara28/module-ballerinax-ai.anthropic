@@ -566,14 +566,6 @@ class AnthropicChunkIterator {
             if event is () || rawData is () {
                 continue;
             }
-            if event == "message_stop" {
-                self.complete();
-                // Anthropic ends the response right after `message_stop`, but the connection is only
-                // released once the body is closed: a caller that reads to the end never calls `close()`.
-                self.releaseConnectionQuietly();
-                return ();
-            }
-
             json|error payload = rawData.fromJsonString();
             if payload is error {
                 // Report the offending payload itself: the parser's own message
@@ -591,8 +583,25 @@ class AnthropicChunkIterator {
                 return self.failWith(toStreamError(payload));
             }
 
+            if event == "message_stop" {
+                // Validated like every other event: a malformed stop must not pass for a complete answer.
+                StreamMessageStop|error messageStop = payload.cloneWithType();
+                if messageStop is error {
+                    return self.failWith(error ai:LlmInvalidResponseError(
+                            string `Invalid or malformed 'message_stop' chunk received from the model: ${messageStop.message()}`));
+                }
+                self.complete();
+                // Anthropic ends the response right after `message_stop`, but the connection is only
+                // released once the body is closed: a caller that reads to the end never calls `close()`.
+                self.releaseConnectionQuietly();
+                return ();
+            }
             if event == "message_start" {
-                self.recordMessageStart(payload);
+                error? started = self.recordMessageStart(payload);
+                if started is error {
+                    return self.failWith(error ai:LlmInvalidResponseError(
+                            string `Invalid or malformed 'message_start' chunk received from the model: ${started.message()}`));
+                }
                 continue;
             }
             if event == "message_delta" {
@@ -620,13 +629,10 @@ class AnthropicChunkIterator {
     }
 
     // Captures the message id, and reports the response id and input-token count carried by
-    // `message_start` to the span. Malformed payloads are ignored; `message_start` never
-    // fails the stream since it carries nothing essential to the caller.
-    private isolated function recordMessageStart(json payload) {
-        StreamMessageStart|error messageStart = payload.cloneWithType();
-        if messageStart is error {
-            return;
-        }
+    // `message_start` to the span. A malformed payload is returned as an error, so the stream
+    // fails instead of carrying on without the message id.
+    private isolated function recordMessageStart(json payload) returns error? {
+        StreamMessageStart messageStart = check payload.cloneWithType();
         self.id = messageStart.message.id;
         recordStreamResponseId(self.span, messageStart.message.id);
         recordStreamInputTokenCount(self.span, messageStart.message.usage.input_tokens);

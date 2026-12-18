@@ -799,3 +799,24 @@ function testGenerateMethodWithTextChunk() returns error? {
     ReviewArray result = check claudeProvider->generate(`How would you rate these text chunks out of ${maxScore}. ${chunks}. Thank you!`);
     test:assertEquals(result, [review, review]);
 }
+
+function invalidStreamCases() returns map<[string, string]> => {
+    "message_stop that is not JSON": ["stopnotjson", "message_stop"],
+    "message_stop that is not an event": ["stopnotrecord", "message_stop"],
+    "malformed message_start": ["startmalformed", "message_start"]
+};
+
+// A stream that carries a malformed event must end with an error, even when a valid
+// `message_stop` would otherwise make it look complete.
+@test:Config {dataProvider: invalidStreamCases}
+function testChatAsStreamFailsOnAnInvalidEvent(string scenario, string event) returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${STREAM_EDGE_SERVICE_URL}/invalid/${scenario}`);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream = check model->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    error? result = from ai:ChatMessageChunk _ in chunkStream
+        do {
+        };
+    test:assertTrue(result is ai:LlmInvalidResponseError, string `${scenario}: the stream must fail, got ${result is error ? result.message() : "success"}`);
+    if result is error {
+        test:assertTrue(result.message().includes(event), string `${scenario}: the error must name '${event}': ${result.message()}`);
+    }
+}
