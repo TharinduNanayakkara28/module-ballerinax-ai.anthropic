@@ -161,7 +161,28 @@ type AnthropicMessage record {|
 |};
 
 # Content block in an Anthropic API request message
-type MessageContentPart TextContentPart|ToolUseContentPart|ToolResultContentPart;
+type MessageContentPart TextContentPart|ToolUseContentPart|ToolResultContentPart|ThinkingContentPart|RedactedThinkingContentPart;
+
+# A thinking block, sent back unchanged in front of the tool calls it led to
+type ThinkingContentPart record {|
+    # The type of content
+    readonly string 'type = "thinking";
+    # The model's reasoning
+    string thinking;
+    # The signature Anthropic checks to accept the block back
+    string signature;
+|};
+
+# A thinking block whose reasoning Anthropic has encrypted, sent back unchanged
+type RedactedThinkingContentPart record {|
+    # The type of content
+    readonly string 'type = "redacted_thinking";
+    # The encrypted reasoning
+    string data;
+|};
+
+# A thinking or redacted thinking block
+type ThinkingPart ThinkingContentPart|RedactedThinkingContentPart;
 
 # Tool use content block representing a tool call made by the model
 type ToolUseContentPart record {|

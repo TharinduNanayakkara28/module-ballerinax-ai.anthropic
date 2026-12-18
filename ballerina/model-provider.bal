@@ -83,6 +83,9 @@ public isolated client class ModelProvider {
     private final decimal? temperature;
     private final ANTHROPIC_API_VERSIONS apiVersion;
     private final (readonly & ThinkingConfig)? thinkingConfig;
+    // The thinking blocks behind each tool call, sent back when that call is in the history: with
+    // thinking on, Anthropic rejects a tool-use turn replayed without them.
+    private final ThinkingStore thinkingStore = new;
 
     # Initializes the Anthropic model with the given connection configuration and model configuration.
     #
@@ -375,21 +378,31 @@ public isolated client class ModelProvider {
 
         // Assign to an explicitly typed local first: `new (..)` cannot infer the stream
         // type when the function's return type is a union (`stream<...>|ai:Error`).
-        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new AnthropicChunkIterator(sseStream, span));
+        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new AnthropicChunkIterator(sseStream, span, self.thinkingStore));
         return chunkStream;
     }
 
     private isolated function getAssistantMessage(AnthropicApiResponse anthropicResponse) returns ai:ChatAssistantMessage|ai:Error {
         string? content = ();
         ai:FunctionCall[] toolCalls = [];
+        ThinkingPart[] thinking = [];
         foreach ContentBlock block in anthropicResponse.content {
             string blockType = block.'type;
             if blockType == "tool_use" {
                 toolCalls.push(check mapContentToFunctionCall(block));
             } else if blockType == "text" {
                 content = block.text;
+            } else {
+                ThinkingPart? part = toThinkingPart(block);
+                if part is ThinkingPart {
+                    thinking.push(part);
+                }
             }
         }
+        self.thinkingStore.put(from ai:FunctionCall call in toolCalls
+            let string? callId = call.id
+            where callId is string
+            select callId, thinking);
         return {role: ai:ASSISTANT, toolCalls: toolCalls == [] ? () : toolCalls, content};
     }
 
@@ -445,8 +458,13 @@ public isolated client class ModelProvider {
                     }
                     continue;
                 }
-                // Include tool calls as tool_use blocks so that the model sees its own calls in the history
+                // Include tool calls as tool_use blocks so that the model sees its own calls in the history,
+                // after the thinking blocks that led to them, which must come first in the turn.
                 MessageContentPart[] content = [];
+                ThinkingPart[]? thinking = self.thinkingStore.get(toolCalls);
+                if thinking is ThinkingPart[] {
+                    content.push(...thinking);
+                }
                 TextContentPart? textPart = buildTextContentPart(message.content ?: "");
                 if textPart is TextContentPart {
                     content.push(textPart);
@@ -534,14 +552,21 @@ public isolated client class ModelProvider {
 class AnthropicChunkIterator {
     private final stream<http:SseEvent, error?> sseStream;
     private final observe:ChatSpan|observe:GenerateContentSpan span;
+    private final ThinkingStore thinkingStore;
     private string? id = ();
+    // The thinking blocks and tool-call ids of this response, kept together once it completes.
+    private ThinkingPart[] thinking = [];
+    private map<int> thinkingAt = {};
+    private string[] toolCallIds = [];
     private boolean completed = false;
     // Whether the underlying event stream was closed, so its connection is released exactly once.
     private boolean released = false;
 
-    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan|observe:GenerateContentSpan span) {
+    isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan|observe:GenerateContentSpan span,
+            ThinkingStore thinkingStore) {
         self.sseStream = sseStream;
         self.span = span;
+        self.thinkingStore = thinkingStore;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
@@ -590,6 +615,7 @@ class AnthropicChunkIterator {
                     return self.failWith(error ai:LlmInvalidResponseError(
                             string `Invalid or malformed 'message_stop' chunk received from the model: ${messageStop.message()}`));
                 }
+                self.thinkingStore.put(self.toolCallIds, self.thinking);
                 self.complete();
                 // Anthropic ends the response right after `message_stop`, but the connection is only
                 // released once the body is closed: a caller that reads to the end never calls `close()`.
@@ -608,6 +634,7 @@ class AnthropicChunkIterator {
                 self.recordMessageDelta(payload);
             }
 
+            self.recordThinking(event, payload);
             ai:ChatMessageChunk?|error chunk = toAiChunk(event, payload, self.id);
             if chunk is error {
                 return self.failWith(error ai:LlmInvalidResponseError(
@@ -636,6 +663,49 @@ class AnthropicChunkIterator {
         self.id = messageStart.message.id;
         recordStreamResponseId(self.span, messageStart.message.id);
         recordStreamInputTokenCount(self.span, messageStart.message.usage.input_tokens);
+    }
+
+    // Keeps the response's thinking blocks, signature included, and its tool-call ids, so the
+    // blocks can be sent back with those calls. Malformed payloads are left to `toAiChunk`.
+    private isolated function recordThinking(string event, json payload) {
+        if event == "content_block_start" {
+            StreamContentBlockStart|error blockStart = payload.cloneWithType();
+            if blockStart is error {
+                return;
+            }
+            ContentBlock block = blockStart.content_block;
+            string? toolCallId = block.id;
+            if block.'type == "tool_use" && toolCallId is string {
+                self.toolCallIds.push(toolCallId);
+                return;
+            }
+            ThinkingPart? part = toThinkingPart(block);
+            if part is ThinkingPart {
+                self.thinkingAt[blockStart.index.toString()] = self.thinking.length();
+                self.thinking.push(part);
+            }
+            return;
+        }
+        if event != "content_block_delta" {
+            return;
+        }
+        StreamContentBlockDelta|error blockDelta = payload.cloneWithType();
+        if blockDelta is error {
+            return;
+        }
+        int? at = self.thinkingAt[blockDelta.index.toString()];
+        if at is () {
+            return;
+        }
+        ThinkingPart part = self.thinking[at];
+        if part is ThinkingContentPart {
+            StreamDelta delta = blockDelta.delta;
+            part.thinking += delta.'type == "thinking_delta" ? delta.thinking ?: "" : "";
+            string? signature = delta.signature;
+            if delta.'type == "signature_delta" && signature is string {
+                part.signature = signature;
+            }
+        }
     }
 
     // Reports the cumulative output-token count and raw finish reason carried by
@@ -935,4 +1005,75 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     }
     return messages !is ai:ChatUserMessage|ai:ChatSystemMessage ? messages :
         {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
+}
+
+# Converts a thinking or redacted thinking content block into the block sent back to Anthropic.
+#
+# + block - A response content block
+# + return - The block to send back, or `()` for any other kind of block
+isolated function toThinkingPart(ContentBlock block) returns ThinkingPart? {
+    if block.'type == "thinking" {
+        return {thinking: block.thinking ?: "", signature: block.signature ?: ""};
+    }
+    string? data = block.data;
+    if block.'type == "redacted_thinking" && data is string {
+        return {data};
+    }
+    return ();
+}
+
+const MAX_STORED_TOOL_CALLS = 1000;
+
+# The thinking blocks behind each tool call the model made, kept until that call is sent back.
+#
+# `ai:ChatAssistantMessage` has no place for Anthropic's signed thinking blocks, so a tool-use turn
+# replayed from the history would lose them, and with thinking on Anthropic rejects that turn. The
+# blocks are kept here by tool-call id instead, for the most recent `MAX_STORED_TOOL_CALLS` calls.
+isolated class ThinkingStore {
+    private final map<readonly & ThinkingPart[]> byToolCall = {};
+    private final string[] oldestFirst = [];
+
+    # Keeps `thinking` as the blocks behind each of `toolCallIds`.
+    #
+    # + toolCallIds - The ids of the tool calls the thinking led to
+    # + thinking - The thinking blocks, in the order the model produced them
+    isolated function put(string[] toolCallIds, ThinkingPart[] thinking) {
+        if toolCallIds.length() == 0 || thinking.length() == 0 {
+            return;
+        }
+        readonly & string[] ids = toolCallIds.cloneReadOnly();
+        readonly & ThinkingPart[] blocks = thinking.cloneReadOnly();
+        lock {
+            foreach string id in ids {
+                if !self.byToolCall.hasKey(id) {
+                    self.oldestFirst.push(id);
+                }
+                self.byToolCall[id] = blocks;
+            }
+            while self.oldestFirst.length() > MAX_STORED_TOOL_CALLS {
+                _ = self.byToolCall.removeIfHasKey(self.oldestFirst.shift());
+            }
+        }
+    }
+
+    # Returns the thinking blocks behind the first of `toolCalls` that has any.
+    #
+    # + toolCalls - The tool calls of an assistant turn
+    # + return - The blocks to send in front of the calls, or `()` when there are none
+    isolated function get(ai:FunctionCall[] toolCalls) returns ThinkingPart[]? {
+        string[] callIds = from ai:FunctionCall call in toolCalls
+            let string? callId = call.id
+            where callId is string
+            select callId;
+        readonly & string[] ids = callIds.cloneReadOnly();
+        lock {
+            foreach string id in ids {
+                readonly & ThinkingPart[]? blocks = self.byToolCall[id];
+                if blocks !is () {
+                    return blocks;
+                }
+            }
+        }
+        return ();
+    }
 }

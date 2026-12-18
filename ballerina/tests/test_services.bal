@@ -321,6 +321,52 @@ service /configtest on new http:Listener(9093) {
         };
     }
 
+    // A thinking turn that ends in a tool call: thinking, redacted thinking, then the call.
+    resource function post thinkingtool/messages(map<json> payload) returns AnthropicApiResponse {
+        capturePayload("thinkingtool", payload);
+        return {
+            id: "msg_tt",
+            'type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-5",
+            content: [
+                {'type: "thinking", thinking: "I need the weather tool.", signature: "sig-chat"},
+                {'type: "redacted_thinking", data: "encrypted-chat"},
+                {'type: "tool_use", id: "toolu_tt", name: "getWeather", input: {city: "Colombo"}}
+            ],
+            stop_reason: "tool_use",
+            stop_sequence: (),
+            usage: {input_tokens: 1, output_tokens: 1}
+        };
+    }
+
+    // The same thinking turn, streamed: the signature arrives in its own delta.
+    resource function post thinkingtoolstream/messages(map<json> payload, http:Caller caller) returns error? {
+        capturePayload("thinkingtoolstream", payload);
+        check caller->respond(sseResponse(
+            "event: message_start\n" +
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ts\",\"type\":\"message\"," +
+            "\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[]," +
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" +
+            "event: content_block_start\n" +
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
+            "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"I need \"}}\n\n" +
+            "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"the tool.\"}}\n\n" +
+            "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-stream\"}}\n\n" +
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+            "event: content_block_start\n" +
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_ts\",\"name\":\"getWeather\",\"input\":{}}}\n\n" +
+            "event: content_block_delta\n" +
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n" +
+            "event: message_delta\n" +
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    }
+
     resource function post 'stream/messages(map<json> payload, http:Caller caller) returns error? {
         capturePayload("chatAsStream", payload);
         check caller->respond(sseResponse(
