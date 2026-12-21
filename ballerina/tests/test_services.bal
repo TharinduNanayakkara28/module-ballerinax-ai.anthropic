@@ -367,6 +367,33 @@ service /configtest on new http:Listener(9093) {
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
     }
 
+    // Streamed thinking turns that end in tool calls, one per scenario in `thinkingStreamScenarios`.
+    resource function post thinkingvariant/[string scenario]/messages(map<json> payload, http:Caller caller)
+            returns error? {
+        capturePayload("thinkingvariant/" + scenario, payload);
+        string body = thinkingStreamScenarios[scenario] ?: "";
+        check caller->respond(sseResponse(
+            "event: message_start\n" +
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tv\",\"type\":\"message\"," +
+            "\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[]," +
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" + body +
+            "event: message_delta\n" +
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n" +
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    }
+
+    // Records the `anthropic-beta` header of a streamed request.
+    resource function post betaheader/messages(http:Request request, http:Caller caller) returns error? {
+        string|http:HeaderNotFoundError beta = request.getHeader("anthropic-beta");
+        capturePayload("betaheader", beta is string ? beta : ());
+        check caller->respond(sseResponse(
+            "event: message_start\n" +
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"type\":\"message\"," +
+            "\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"content\":[]," +
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" +
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    }
+
     resource function post 'stream/messages(map<json> payload, http:Caller caller) returns error? {
         capturePayload("chatAsStream", payload);
         check caller->respond(sseResponse(
@@ -377,6 +404,44 @@ service /configtest on new http:Listener(9093) {
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
     }
 }
+
+// Content-block events for `/configtest/thinkingvariant/{scenario}`, between `message_start` and the closing
+// `message_delta` (stop reason `tool_use`) and `message_stop`.
+final readonly & map<string> thinkingStreamScenarios = {
+    // A signed thinking block and a redacted one, then a tool call.
+    "redacted": thinkingBlockEvents(0, "Weighing it.", "sig-rd") +
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"encrypted-stream\"}}\n\n" +
+        toolUseEvents(2, "toolu_rd", "{}"),
+    // A thinking block whose signature never arrives.
+    "unsigned": "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Unsigned.\"}}\n\n" +
+        toolUseEvents(1, "toolu_us", "{}"),
+    // A signed thinking block next to a redacted one that carries no data.
+    "redactednodata": thinkingBlockEvents(0, "Weighing it.", "sig-rn") +
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\"}}\n\n" +
+        toolUseEvents(2, "toolu_rn", "{}"),
+    // Thinking and text shift the content-block index of two parallel calls; the first call's arguments
+    // arrive in two fragments.
+    "parallel": thinkingBlockEvents(0, "Two calls.", "sig-p") +
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking.\"}}\n\n" +
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_p1\",\"name\":\"getWeather\",\"input\":{}}}\n\n" +
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\": \"}}\n\n" +
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_p2\",\"name\":\"getTime\",\"input\":{}}}\n\n" +
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Colombo\\\"}\"}}\n\n" +
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n"
+};
+
+// The events of a signed thinking block at content-block `index`.
+isolated function thinkingBlockEvents(int index, string thinking, string signature) returns string =>
+    string `event: content_block_start${"\n"}data: {"type":"content_block_start","index":${index},"content_block":{"type":"thinking","thinking":""}}${"\n\n"}` +
+    string `event: content_block_delta${"\n"}data: {"type":"content_block_delta","index":${index},"delta":{"type":"thinking_delta","thinking":"${thinking}"}}${"\n\n"}` +
+    string `event: content_block_delta${"\n"}data: {"type":"content_block_delta","index":${index},"delta":{"type":"signature_delta","signature":"${signature}"}}${"\n\n"}`;
+
+// The events of a `getWeather` tool call at content-block `index`, with its arguments in one fragment.
+isolated function toolUseEvents(int index, string id, string arguments) returns string =>
+    string `event: content_block_start${"\n"}data: {"type":"content_block_start","index":${index},"content_block":{"type":"tool_use","id":"${id}","name":"getWeather","input":{}}}${"\n\n"}` +
+    string `event: content_block_delta${"\n"}data: {"type":"content_block_delta","index":${index},"delta":{"type":"input_json_delta","partial_json":${arguments.toJsonString()}}}${"\n\n"}`;
 
 // Streams that fail after the transport has already reported success. Each one models a way
 // a generation can break mid-flight without the HTTP layer noticing.
@@ -426,6 +491,11 @@ service /streamedge on new http:Listener(9092) {
         string body = invalidStreamScenarios[scenario] ?: "";
         check caller->respond(sseResponse(
             re `\{START\}`.replaceAll(re `\{TEXT\}`.replaceAll(re `\{STOP\}`.replaceAll(body, stop), text), 'start)));
+    }
+
+    // The request is rejected before the stream starts.
+    resource function post badrequest/messages(map<json> payload) returns http:BadRequest {
+        return {body: {'type: "error", 'error: {'type: "invalid_request_error", message: "max_tokens: field required"}}};
     }
 
     // A chunk whose `data` is not valid JSON.
@@ -514,5 +584,9 @@ final readonly & map<string> invalidStreamScenarios = {
     "thinkingmissing": "{START}event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\"}}\n\n{STOP}",
     "partialjsonmissing": "{START}event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\"}}\n\n{STOP}",
     "tooluseidmissing": "{START}event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"getWeather\",\"input\":{}}}\n\n{STOP}",
-    "toolusenamemissing": "{START}event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"input\":{}}}\n\n{STOP}"
+    "toolusenamemissing": "{START}event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"input\":{}}}\n\n{STOP}",
+    // Not invalid, but served the same way: an `error` event without data, and stops for `max_tokens` and `pause_turn`.
+    "errornodata": "{START}{TEXT}event: error\n\n{STOP}",
+    "maxtokens": "{START}{TEXT}event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":1}}\n\n{STOP}",
+    "pauseturn": "{START}{TEXT}event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":1}}\n\n{STOP}"
 };

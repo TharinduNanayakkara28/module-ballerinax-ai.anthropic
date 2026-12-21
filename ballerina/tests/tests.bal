@@ -825,3 +825,82 @@ function testChatAsStreamFailsOnAnInvalidEvent(string scenario, string event) re
         test:assertTrue(result.message().includes(event), string `${scenario}: the error must name '${event}': ${result.message()}`);
     }
 }
+
+// An `error` event must fail the stream even without data, instead of being skipped until a later
+// `message_stop` makes the partial answer look complete.
+@test:Config
+function testChatAsStreamFailsOnAnErrorEventWithoutData() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${STREAM_EDGE_SERVICE_URL}/invalid/errornodata`);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream = check model->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    error? result = from ai:ChatMessageChunk _ in chunkStream
+        do {
+        };
+    test:assertTrue(result is ai:LlmConnectionError, string `the stream must fail, got ${result is error ? result.message() : "success"}`);
+    if result is error {
+        test:assertTrue(result.message().includes("no data"), result.message());
+    }
+}
+
+// A text stream cut off by `max_tokens` yields the text received, then ends with an error rather than
+// passing the partial answer off as complete.
+@test:Config
+function testGenerateAsStreamReportsAnAnswerCutOffByMaxTokens() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${STREAM_EDGE_SERVICE_URL}/invalid/maxtokens`);
+    stream<string, ai:Error?> textStream = check model->generateAsStream(`Say hello`);
+    string text = "";
+    error? result = from string fragment in textStream
+        do {
+            text += fragment;
+        };
+    test:assertEquals(text, "Hi");
+    test:assertTrue(result is ai:LlmInvalidGenerationError, string `expected an incomplete-answer error, got ${result is error ? result.message() : "success"}`);
+}
+
+// A stop reason with no `ai:FinishReason` of its own, such as `pause_turn`, still ends with a finish chunk.
+@test:Config
+function testChatAsStreamMapsAnUnknownStopReasonToOther() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${STREAM_EDGE_SERVICE_URL}/invalid/pauseturn`);
+    stream<ai:ChatMessageChunk, ai:Error?> chunkStream = check model->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    ai:FinishReason? finishReason = ();
+    check from ai:ChatMessageChunk chunk in chunkStream
+        do {
+            ai:FinishReason? reason = chunk?.finishReason;
+            if reason !is () {
+                finishReason = reason;
+            }
+        };
+    test:assertEquals(finishReason, ai:OTHER);
+}
+
+// A request rejected before the stream starts reports its status and Anthropic's error, as `chat` does,
+// and isn't mistaken for a connection failure.
+@test:Config
+function testChatAsStreamReportsARejectedRequest() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${STREAM_EDGE_SERVICE_URL}/badrequest`);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = model->chatAsStream([{role: ai:USER, content: "Say hello"}]);
+    if result !is ai:Error {
+        test:assertFail("Expected the rejected request to fail");
+    }
+    test:assertTrue(result is ai:LlmInvalidResponseError, result.message());
+    test:assertTrue(result.message().includes("status 400"), result.message());
+    test:assertTrue(result.message().includes("max_tokens: field required"), result.message());
+}
+
+// `generateAsStream` builds its request as `generate` does, Files API beta header included.
+@test:Config
+function testGenerateAsStreamSendsTheFilesApiBetaHeader() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, string `${CONFIG_TEST_SERVICE_URL}/betaheader`);
+    stream<string, ai:Error?> text = check model->generateAsStream(`Say hello`);
+    check from string _ in text
+        do {
+        };
+    test:assertEquals(getCapturedPayload("betaheader"), "files-api-2025-04-14");
+}
+
+// A JSON error event's message is capped, so a gateway can't put any amount of text into the error.
+@test:Config
+function testStreamErrorMessageIsCapped() {
+    ai:Error err = toStreamError({'type: "error", 'error: {'type: "overloaded_error", message: string:'join("", ...from int _ in 0 ..< 500 select "x")}});
+    test:assertTrue(err.message().length() < 300, err.message().length().toString());
+    test:assertTrue(err.message().endsWith("..."), err.message());
+}

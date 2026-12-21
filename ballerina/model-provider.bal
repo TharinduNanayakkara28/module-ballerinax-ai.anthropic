@@ -19,6 +19,7 @@ import ballerina/ai.observe;
 import ballerina/http;
 import ballerina/jballerina.java;
 import ballerina/log;
+import ballerina/observe as tracing;
 
 const DEFAULT_ANTHROPIC_SERVICE_URL = "https://api.anthropic.com/v1";
 const DEFAULT_MAX_TOKEN_COUNT = 4096;
@@ -83,8 +84,8 @@ public isolated client class ModelProvider {
     private final decimal? temperature;
     private final ANTHROPIC_API_VERSIONS apiVersion;
     private final (readonly & ThinkingConfig)? thinkingConfig;
-    // The thinking blocks behind each tool call, sent back when that call is in the history: with
-    // thinking on, Anthropic rejects a tool-use turn replayed without them.
+    // The thinking blocks behind each tool call, sent back when that call is in the history, so the
+    // model keeps the reasoning that led to the call.
     private final ThinkingStore thinkingStore = new;
 
     # Initializes the Anthropic model with the given connection configuration and model configuration.
@@ -252,6 +253,11 @@ public isolated client class ModelProvider {
     }
 
     # Uses the Anthropic API to generate a streaming response.
+    #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
     # + messages - List of chat messages or a user message
     # + tools - Tool definitions to be used for the tool call
     # + stop - Stop sequence to stop the completion
@@ -261,25 +267,22 @@ public isolated client class ModelProvider {
             ai:ChatCompletionFunctions[] tools = [],
             string? stop = ())
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
-        observe:ChatSpan span = observe:createChatSpan(self.modelType);
-        span.addProvider("anthropic");
-        decimal? temperature = self.temperature;
-        if temperature is decimal && self.thinkingConfig !is EnabledThinking|AdaptiveThinking {
-            // Temperature is only sent when extended thinking is inactive; recording it
-            // otherwise would report a value the request never carried.
-            span.addTemperature(temperature);
-        }
-        json|ai:Error inputMessage = convertMessageToJson(messages);
-        if inputMessage is json {
-            span.addInputMessages(inputMessage);
-        }
-
+        json|ai:Error inputMessages = convertMessageToJson(messages);
         AnthropicMessage[]|ai:Error anthropicMessages = self.mapToAnthropicMessages(messages);
-        if anthropicMessages is ai:Error {
-            span.close(anthropicMessages);
-            return anthropicMessages;
-        }
+        map<json>|ai:Error requestPayload = anthropicMessages is ai:Error
+            ? anthropicMessages : self.buildChatStreamRequest(anthropicMessages, tools, stop);
+        // The span stays open while the stream is read, so it is started on a separate strand. Started on the
+        // caller's strand, it would still be that strand's current span when this method returns, and the
+        // caller's later spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                requestPayload is ai:Error ? requestPayload : requestPayload.cloneReadOnly(),
+                inputMessages is ai:Error ? () : inputMessages.cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
 
+    // Builds the request body of a streamed chat.
+    private isolated function buildChatStreamRequest(AnthropicMessage[] anthropicMessages,
+            ai:ChatCompletionFunctions[] tools, string? stop) returns map<json> {
         map<json> requestPayload = {
             model: self.modelType,
             max_tokens: self.maxTokens,
@@ -287,28 +290,40 @@ public isolated client class ModelProvider {
             'stream: true
         };
         self.applyThinkingConfig(requestPayload);
-
         if stop is string {
-            span.addStopSequence(stop);
             requestPayload["stop_sequences"] = [stop];
         }
-
         if tools.length() > 0 {
-            span.addTools(tools);
             requestPayload["tools"] = self.mapToAnthropicTools(tools);
         }
+        return requestPayload;
+    }
 
-        map<string> & readonly|ai:Error authHeaders = self.authProvider.getHeaders();
-        if authHeaders is ai:Error {
-            span.close(authHeaders);
-            return authHeaders;
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate strand.
+    private isolated function openChatStream(map<json> & readonly|ai:Error requestPayload, json & readonly inputMessages,
+            ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        observe:ChatSpan span = observe:createChatSpan(self.modelType);
+        span.addProvider("anthropic");
+        self.recordTemperature(span);
+        if inputMessages !is () {
+            span.addInputMessages(inputMessages);
         }
-        map<string> headers = {
-            "anthropic-version": self.apiVersion,
-            "content-type": "application/json"
-        };
-        addAuthHeaders(headers, authHeaders);
-
+        if requestPayload is ai:Error {
+            span.close(requestPayload);
+            return requestPayload;
+        }
+        if stop is string {
+            span.addStopSequence(stop);
+        }
+        if tools.length() > 0 {
+            span.addTools(tools);
+        }
+        map<string>|ai:Error headers = self.streamHeaders();
+        if headers is ai:Error {
+            span.close(headers);
+            return headers;
+        }
         return self.openChunkStream(requestPayload, headers, span);
     }
 
@@ -316,19 +331,27 @@ public isolated client class ModelProvider {
     # the generated answer as text fragments. The request is built from the prompt the same
     # way as for `generate` (text, image and file content parts).
     #
+    # The returned stream holds the HTTP connection to the model and the observability span open
+    # until it is read to the end or closed. Call `close()` on the stream when you stop reading it
+    # early, or the connection and the span stay open.
+    #
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        DocumentContentPart[]|ai:Error content = generateChatCreationContent(prompt);
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened =
+            start self.openGenerateStream(content is ai:Error ? content : content.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it on a
+    // separate strand.
+    private isolated function openGenerateStream(DocumentContentPart[] & readonly|ai:Error content)
+            returns stream<string, ai:Error?>|ai:Error {
         observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
         span.addProvider("anthropic");
-        decimal? temperature = self.temperature;
-        if temperature is decimal && self.thinkingConfig !is EnabledThinking|AdaptiveThinking {
-            // Temperature is only sent when extended thinking is inactive; recording it
-            // otherwise would report a value the request never carried.
-            span.addTemperature(temperature);
-        }
-
-        DocumentContentPart[]|ai:Error content = generateChatCreationContent(prompt);
+        self.recordTemperature(span);
         if content is ai:Error {
             span.close(content);
             return content;
@@ -345,22 +368,42 @@ public isolated client class ModelProvider {
         };
         self.applyThinkingConfig(requestPayload);
 
-        map<string> & readonly|ai:Error authHeaders = self.authProvider.getHeaders();
-        if authHeaders is ai:Error {
-            span.close(authHeaders);
-            return authHeaders;
+        map<string>|ai:Error headers = self.streamHeaders();
+        if headers is ai:Error {
+            span.close(headers);
+            return headers;
         }
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check self.openChunkStream(requestPayload, headers, span);
+        // `ai:toTextStream` ends the text with an `ai:LlmInvalidGenerationError` when the model stops at
+        // `max_tokens` or for a refusal, so a cut-off answer is not passed off as complete.
+        return ai:toTextStream(chunks);
+    }
+
+    // Records the configured temperature on `span`. It is sent only when extended thinking is inactive, so
+    // recording it otherwise would report a value the request never carried.
+    private isolated function recordTemperature(observe:ChatSpan|observe:GenerateContentSpan span) {
+        decimal? temperature = self.temperature;
+        if temperature is () || self.thinkingConfig is EnabledThinking|AdaptiveThinking {
+            return;
+        }
+        if span is observe:ChatSpan {
+            span.addTemperature(temperature);
+        } else if span is observe:GenerateContentSpan {
+            span.addTemperature(temperature);
+        }
+    }
+
+    // The headers of a streamed request. They carry the Files API beta, as `generate` does, so a prompt that
+    // refers to an uploaded file works when streamed too.
+    private isolated function streamHeaders() returns map<string>|ai:Error {
+        map<string> & readonly authHeaders = check self.authProvider.getHeaders();
         map<string> headers = {
             "anthropic-version": self.apiVersion,
-            "content-type": "application/json"
+            "content-type": "application/json",
+            "anthropic-beta": "files-api-2025-04-14"
         };
         addAuthHeaders(headers, authHeaders);
-
-        stream<ai:ChatMessageChunk, ai:Error?>|ai:Error chunks = self.openChunkStream(requestPayload, headers, span);
-        if chunks is ai:Error {
-            return chunks;
-        }
-        return new stream<string, ai:Error?>(new ChunkTextIterator(chunks));
+        return headers;
     }
 
     // Opens the SSE stream for `requestPayload`. The span is closed here if the connection
@@ -370,8 +413,9 @@ public isolated client class ModelProvider {
         stream<http:SseEvent, error?>|error sseStream =
             self.AnthropicClient->/messages.post(requestPayload, headers);
         if sseStream is error {
-            ai:Error err = error ai:LlmConnectionError(
-                    string `Error while connecting to the model: ${sseStream.message()}`);
+            // Mapped as for `chat`, so a rejected request reports its status and Anthropic's error body,
+            // and only a failure to connect is an `ai:LlmConnectionError`.
+            ai:Error err = createLlmErrorFromHttpError(sseStream);
             closeStreamSpan(span, err);
             return err;
         }
@@ -386,6 +430,7 @@ public isolated client class ModelProvider {
         string? content = ();
         ai:FunctionCall[] toolCalls = [];
         ThinkingPart[] thinking = [];
+        boolean thinkingComplete = true;
         foreach ContentBlock block in anthropicResponse.content {
             string blockType = block.'type;
             if blockType == "tool_use" {
@@ -393,16 +438,20 @@ public isolated client class ModelProvider {
             } else if blockType == "text" {
                 content = block.text;
             } else {
-                ThinkingPart? part = toThinkingPart(block);
+                ThinkingPart|error? part = toThinkingPart(block);
                 if part is ThinkingPart {
                     thinking.push(part);
+                } else if part is error {
+                    thinkingComplete = false;
                 }
             }
         }
-        self.thinkingStore.put(from ai:FunctionCall call in toolCalls
-            let string? callId = call.id
-            where callId is string
-            select callId, thinking);
+        if thinkingComplete {
+            self.thinkingStore.put(from ai:FunctionCall call in toolCalls
+                let string? callId = call.id
+                where callId is string
+                select {id: callId, name: call.name, arguments: call.arguments ?: {}}, thinking);
+        }
         return {role: ai:ASSISTANT, toolCalls: toolCalls == [] ? () : toolCalls, content};
     }
 
@@ -554,19 +603,28 @@ class AnthropicChunkIterator {
     private final observe:ChatSpan|observe:GenerateContentSpan span;
     private final ThinkingStore thinkingStore;
     private string? id = ();
-    // The thinking blocks and tool-call ids of this response, kept together once it completes.
+    // The thinking blocks and tool calls of this response, stored together once it ends.
     private ThinkingPart[] thinking = [];
     private map<int> thinkingAt = {};
-    private string[] toolCallIds = [];
+    // Set when a thinking block arrives without the data needed to send it back.
+    private boolean thinkingIncomplete = false;
+    private boolean thinkingStored = false;
+    // The tool calls of this response, keyed by their content-block index.
+    private map<StreamedToolUse> toolUses = {};
+    // Whether the streamed output is kept for the span. Off when tracing is disabled, so a stream
+    // doesn't hold the whole answer in memory for a span that records nothing.
+    private final boolean recordOutput;
+    private string[] contentFragments = [];
     private boolean completed = false;
     // Whether the underlying event stream was closed, so its connection is released exactly once.
     private boolean released = false;
 
     isolated function init(stream<http:SseEvent, error?> sseStream, observe:ChatSpan|observe:GenerateContentSpan span,
-            ThinkingStore thinkingStore) {
+            ThinkingStore thinkingStore, boolean recordOutput = tracing:isTracingEnabled()) {
         self.sseStream = sseStream;
         self.span = span;
         self.thinkingStore = thinkingStore;
+        self.recordOutput = recordOutput;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
@@ -588,7 +646,13 @@ class AnthropicChunkIterator {
             http:SseEvent sseEvent = nextEvent.value;
             string? event = sseEvent.event;
             string? rawData = sseEvent.data;
+            if event == "error" && rawData is () {
+                // An error event must not be skipped: a later `message_stop` would pass the truncated
+                // answer off as complete.
+                return self.failWith(error ai:LlmConnectionError("Model stream failed with an error event that has no data"));
+            }
             if event is () || rawData is () {
+                // Keep-alive comments and other events without data carry nothing for the caller.
                 continue;
             }
             json|error payload = rawData.fromJsonString();
@@ -615,7 +679,7 @@ class AnthropicChunkIterator {
                     return self.failWith(error ai:LlmInvalidResponseError(
                             string `Invalid or malformed 'message_stop' chunk received from the model: ${messageStop.message()}`));
                 }
-                self.thinkingStore.put(self.toolCallIds, self.thinking);
+                self.storeThinking();
                 self.complete();
                 // Anthropic ends the response right after `message_stop`, but the connection is only
                 // released once the body is closed: a caller that reads to the end never calls `close()`.
@@ -641,6 +705,10 @@ class AnthropicChunkIterator {
                         string `Invalid or malformed '${event}' chunk received from the model: ${chunk.message()}`));
             }
             if chunk is ai:ChatMessageChunk {
+                string? content = chunk?.content;
+                if self.recordOutput && content is string {
+                    self.contentFragments.push(content);
+                }
                 return {value: chunk};
             }
         }
@@ -665,7 +733,7 @@ class AnthropicChunkIterator {
         recordStreamInputTokenCount(self.span, messageStart.message.usage.input_tokens);
     }
 
-    // Keeps the response's thinking blocks, signature included, and its tool-call ids, so the
+    // Keeps the response's thinking blocks, signature included, and its tool calls, so the
     // blocks can be sent back with those calls. Malformed payloads are left to `toAiChunk`.
     private isolated function recordThinking(string event, json payload) {
         if event == "content_block_start" {
@@ -675,14 +743,17 @@ class AnthropicChunkIterator {
             }
             ContentBlock block = blockStart.content_block;
             string? toolCallId = block.id;
-            if block.'type == "tool_use" && toolCallId is string {
-                self.toolCallIds.push(toolCallId);
+            string? toolName = block.name;
+            if block.'type == "tool_use" && toolCallId is string && toolName is string {
+                self.toolUses[blockStart.index.toString()] = {index: blockStart.index, id: toolCallId, name: toolName};
                 return;
             }
-            ThinkingPart? part = toThinkingPart(block);
+            ThinkingPart|error? part = toThinkingPart(block);
             if part is ThinkingPart {
                 self.thinkingAt[blockStart.index.toString()] = self.thinking.length();
                 self.thinking.push(part);
+            } else if part is error {
+                self.thinkingIncomplete = true;
             }
             return;
         }
@@ -691,6 +762,14 @@ class AnthropicChunkIterator {
         }
         StreamContentBlockDelta|error blockDelta = payload.cloneWithType();
         if blockDelta is error {
+            return;
+        }
+        StreamedToolUse? toolUse = self.toolUses[blockDelta.index.toString()];
+        if toolUse is StreamedToolUse {
+            string? partialJson = blockDelta.delta.partial_json;
+            if blockDelta.delta.'type == "input_json_delta" && partialJson is string {
+                toolUse.arguments += partialJson;
+            }
             return;
         }
         int? at = self.thinkingAt[blockDelta.index.toString()];
@@ -708,19 +787,49 @@ class AnthropicChunkIterator {
         }
     }
 
-    // Reports the cumulative output-token count and raw finish reason carried by
-    // `message_delta` to the span. Malformed payloads are ignored here; `toAiChunk` surfaces
+    // Reports the cumulative token counts and raw finish reason carried by `message_delta` to
+    // the span. Malformed payloads are ignored here; `toAiChunk` surfaces
     // the parse error to the caller.
     private isolated function recordMessageDelta(json payload) {
         StreamMessageDelta|error messageDelta = payload.cloneWithType();
         if messageDelta is error {
             return;
         }
-        recordStreamOutputTokenCount(self.span, messageDelta.usage.output_tokens);
+        MessageDeltaUsage usage = messageDelta.usage;
+        int? inputTokens = usage.input_tokens;
+        if inputTokens is int {
+            // A later count replaces the one `message_start` reported.
+            recordStreamInputTokenCount(self.span, inputTokens);
+        }
+        recordStreamOutputTokenCount(self.span, usage.output_tokens);
         string? stopReason = messageDelta.delta.stop_reason;
         if stopReason is string {
             recordStreamFinishReason(self.span, stopReason);
+            // The finish chunk is the last one the caller needs, and it may close the stream right after it,
+            // before `message_stop`, so the thinking blocks are stored now.
+            self.storeThinking();
         }
+    }
+
+    // Stores this response's thinking blocks with its tool calls, once. Nothing is stored when a block can't be
+    // sent back as it was received: Anthropic accepts a turn without its thinking blocks, but rejects one with
+    // only some of them, or with a block that is changed or unsigned.
+    private isolated function storeThinking() {
+        if self.thinkingStored {
+            return;
+        }
+        self.thinkingStored = true;
+        if self.thinkingIncomplete || !isReplayable(self.thinking) {
+            return;
+        }
+        StoredToolCall[] calls = [];
+        foreach StreamedToolUse toolUse in self.toolUses {
+            map<json>|error arguments = parseStreamedArguments(toolUse.arguments);
+            if arguments is map<json> {
+                calls.push({id: toolUse.id, name: toolUse.name, arguments});
+            }
+        }
+        self.thinkingStore.put(calls, self.thinking);
     }
 
     private isolated function isCompleted() returns boolean {
@@ -734,6 +843,7 @@ class AnthropicChunkIterator {
         if self.markCompleted() {
             return;
         }
+        self.recordOutputMessage();
         closeStreamSpan(self.span, ());
     }
 
@@ -747,6 +857,7 @@ class AnthropicChunkIterator {
         if self.markCompleted() {
             return err;
         }
+        self.recordOutputMessage();
         closeStreamSpan(self.span, err);
         return err;
     }
@@ -773,6 +884,35 @@ class AnthropicChunkIterator {
             return ();
         }
         return self.sseStream.close();
+    }
+
+    # Records the answer streamed so far on the span, as `chat` records its response.
+    private isolated function recordOutputMessage() {
+        if !self.recordOutput {
+            return;
+        }
+        string content = string:'join("", ...self.contentFragments);
+        ai:FunctionCall[] toolCalls = from StreamedToolUse toolUse in self.toolUses
+            order by toolUse.index ascending
+            let map<json>|error arguments = parseStreamedArguments(toolUse.arguments)
+            select {name: toolUse.name, id: toolUse.id, arguments: arguments is map<json> ? arguments : ()};
+        if content.length() == 0 && toolCalls.length() == 0 {
+            return;
+        }
+        ai:ChatAssistantMessage output = {
+            role: ai:ASSISTANT,
+            content: content.length() > 0 ? content : (),
+            toolCalls: toolCalls.length() > 0 ? toolCalls : ()
+        };
+        json outputJson = output.toJson();
+        observe:ChatSpan|observe:GenerateContentSpan span = self.span;
+        if span is observe:ChatSpan {
+            span.addOutputMessages(outputJson);
+            span.addOutputType(observe:TEXT);
+        } else if span is observe:GenerateContentSpan {
+            span.addOutputMessages(outputJson);
+            span.addOutputType(observe:TEXT);
+        }
     }
 
     # Marks the stream completed.
@@ -815,7 +955,8 @@ isolated function toStreamError(json payload) returns ai:Error {
     if detail is () {
         return error ai:LlmConnectionError("Model stream failed");
     }
-    string message = detail.message ?: "Model stream failed";
+    // Capped like non-JSON error data: a gateway can put any amount of text here, and it ends up in logs and spans.
+    string message = truncateForMessage(detail.message ?: "Model stream failed");
     string? errorType = detail.'type;
     if errorType is string {
         return error ai:LlmConnectionError(string `Model stream failed with '${errorType}': ${message}`);
@@ -827,11 +968,24 @@ isolated function toStreamError(json payload) returns ai:Error {
 // their common `LlmSpan` interface (a cross-module object-type-inclusion limitation), so
 // each of these narrows to the concrete type before delegating.
 
+# Closes the span of a streamed response on a separate strand. Closing a span makes its parent the
+# current span of the strand that closes it, so closing it on the strand that reads the stream would
+# nest that strand's later spans under the call that opened the stream.
+#
+# + span - The span of the streamed response
+# + err - The error the stream ended with, if any
 isolated function closeStreamSpan(observe:ChatSpan|observe:GenerateContentSpan span, ai:Error? err) {
+    future<()> closed;
     if span is observe:ChatSpan {
-        span.close(err);
+        closed = start span.close(err);
     } else if span is observe:GenerateContentSpan {
-        span.close(err);
+        closed = start span.close(err);
+    } else {
+        return;
+    }
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
     }
 }
 
@@ -866,34 +1020,6 @@ isolated function recordStreamFinishReason(observe:ChatSpan|observe:GenerateCont
     } else if span is observe:GenerateContentSpan {
         span.addFinishReason(reason);
         span.addOutputType(observe:TEXT);
-    }
-}
-
-# Projects a `ai:ChatMessageChunk` stream onto its answer text, yielding each non-empty
-# `content` fragment and skipping tool-call, reasoning, and finish-only chunks. Backs
-# `generateAsStream`; closing it closes the underlying chunk stream.
-class ChunkTextIterator {
-    private final stream<ai:ChatMessageChunk, ai:Error?> chunks;
-
-    isolated function init(stream<ai:ChatMessageChunk, ai:Error?> chunks) {
-        self.chunks = chunks;
-    }
-
-    public isolated function next() returns record {|string value;|}|ai:Error? {
-        while true {
-            record {|ai:ChatMessageChunk value;|}|ai:Error? next = self.chunks.next();
-            if next !is record {|ai:ChatMessageChunk value;|} {
-                return next;
-            }
-            string? content = next.value.content;
-            if content is string && content.length() > 0 {
-                return {value: content};
-            }
-        }
-    }
-
-    public isolated function close() returns ai:Error? {
-        return self.chunks.close();
     }
 }
 
@@ -1011,44 +1137,110 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
 #
 # + block - A response content block
 # + return - The block to send back, or `()` for any other kind of block
-isolated function toThinkingPart(ContentBlock block) returns ThinkingPart? {
+isolated function toThinkingPart(ContentBlock block) returns ThinkingPart|error? {
     if block.'type == "thinking" {
+        // A streamed block's signature arrives later, in a `signature_delta`; `isReplayable` checks it is set.
         return {thinking: block.thinking ?: "", signature: block.signature ?: ""};
     }
-    string? data = block.data;
-    if block.'type == "redacted_thinking" && data is string {
-        return {data};
+    if block.'type != "redacted_thinking" {
+        return ();
     }
-    return ();
+    string? data = block.data;
+    if data is () {
+        return error("a 'redacted_thinking' block must carry 'data'");
+    }
+    return {data};
 }
+
+# Whether `thinking` can be sent back as it was received: every thinking block must be signed.
+#
+# + thinking - The thinking blocks of one response
+# + return - `true` if every block can be sent back
+isolated function isReplayable(ThinkingPart[] thinking) returns boolean {
+    foreach ThinkingPart part in thinking {
+        if part is ThinkingContentPart && part.signature.length() == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+# Parses the arguments of a streamed tool call, joined from its `input_json_delta` fragments.
+#
+# + arguments - The joined JSON fragments; empty when the call has no arguments
+# + return - The arguments, or an error when they are not a JSON object
+isolated function parseStreamedArguments(string arguments) returns map<json>|error {
+    if arguments.trim().length() == 0 {
+        return {};
+    }
+    return arguments.fromJsonStringWithType();
+}
+
+# A tool call being assembled from a streamed response.
+type StreamedToolUse record {|
+    # The content-block index of the call
+    int index;
+    # The tool-call id
+    string id;
+    # The tool name
+    string name;
+    # The JSON fragments of the arguments, joined
+    string arguments = "";
+|};
+
+# A tool call the thinking blocks are stored for, as the model made it.
+type StoredToolCall record {|
+    # The tool-call id
+    string id;
+    # The tool name
+    string name;
+    # The arguments
+    map<json> arguments;
+|};
+
+# The thinking blocks stored for one tool call, with the call they belong to.
+type StoredThinking record {|
+    # The tool name of the call
+    string name;
+    # The arguments of the call
+    map<json> arguments;
+    # The thinking blocks of the response that made the call
+    ThinkingPart[] blocks;
+|};
 
 const MAX_STORED_TOOL_CALLS = 1000;
 
 # The thinking blocks behind each tool call the model made, kept until that call is sent back.
 #
 # `ai:ChatAssistantMessage` has no place for Anthropic's signed thinking blocks, so a tool-use turn
-# replayed from the history would lose them, and with thinking on Anthropic rejects that turn. The
-# blocks are kept here by tool-call id instead, for the most recent `MAX_STORED_TOOL_CALLS` calls.
+# replayed from the history would lose them. The blocks are kept here by tool-call id instead, for the
+# most recent `MAX_STORED_TOOL_CALLS` calls of this provider instance.
+#
+# A turn whose blocks are not here (it was evicted, or made through another instance, for example
+# before a restart) is sent without them. Anthropic accepts a turn with all of its thinking blocks
+# dropped, and the model loses only that reasoning. A turn is never sent with some of its blocks, which
+# Anthropic rejects. Eviction removes the oldest calls first, so a conversation loses its earliest
+# turns' blocks first, which keeps the blocks of its later turns valid.
 isolated class ThinkingStore {
-    private final map<readonly & ThinkingPart[]> byToolCall = {};
+    private final map<readonly & StoredThinking> byToolCall = {};
     private final string[] oldestFirst = [];
 
-    # Keeps `thinking` as the blocks behind each of `toolCallIds`.
+    # Keeps `thinking` as the blocks behind each of `toolCalls`.
     #
-    # + toolCallIds - The ids of the tool calls the thinking led to
+    # + toolCalls - The tool calls the thinking led to
     # + thinking - The thinking blocks, in the order the model produced them
-    isolated function put(string[] toolCallIds, ThinkingPart[] thinking) {
-        if toolCallIds.length() == 0 || thinking.length() == 0 {
+    isolated function put(StoredToolCall[] toolCalls, ThinkingPart[] thinking) {
+        if toolCalls.length() == 0 || thinking.length() == 0 {
             return;
         }
-        readonly & string[] ids = toolCallIds.cloneReadOnly();
+        readonly & StoredToolCall[] calls = toolCalls.cloneReadOnly();
         readonly & ThinkingPart[] blocks = thinking.cloneReadOnly();
         lock {
-            foreach string id in ids {
-                if !self.byToolCall.hasKey(id) {
-                    self.oldestFirst.push(id);
+            foreach StoredToolCall call in calls {
+                if !self.byToolCall.hasKey(call.id) {
+                    self.oldestFirst.push(call.id);
                 }
-                self.byToolCall[id] = blocks;
+                self.byToolCall[call.id] = {name: call.name, arguments: call.arguments, blocks};
             }
             while self.oldestFirst.length() > MAX_STORED_TOOL_CALLS {
                 _ = self.byToolCall.removeIfHasKey(self.oldestFirst.shift());
@@ -1056,21 +1248,22 @@ isolated class ThinkingStore {
         }
     }
 
-    # Returns the thinking blocks behind the first of `toolCalls` that has any.
+    # Returns the thinking blocks behind the first of `toolCalls` that has any. A call matches only when its
+    # name and arguments are the ones the model produced, so a history from elsewhere that reuses a tool-call
+    # id doesn't get another conversation's reasoning.
     #
     # + toolCalls - The tool calls of an assistant turn
     # + return - The blocks to send in front of the calls, or `()` when there are none
     isolated function get(ai:FunctionCall[] toolCalls) returns ThinkingPart[]? {
-        string[] callIds = from ai:FunctionCall call in toolCalls
+        readonly & StoredToolCall[] calls = from ai:FunctionCall call in toolCalls
             let string? callId = call.id
             where callId is string
-            select callId;
-        readonly & string[] ids = callIds.cloneReadOnly();
+            select {id: callId, name: call.name, arguments: (call.arguments ?: {}).cloneReadOnly()};
         lock {
-            foreach string id in ids {
-                readonly & ThinkingPart[]? blocks = self.byToolCall[id];
-                if blocks !is () {
-                    return blocks;
+            foreach StoredToolCall call in calls {
+                readonly & StoredThinking? stored = self.byToolCall[call.id];
+                if stored is StoredThinking && stored.name == call.name && stored.arguments == call.arguments {
+                    return stored.blocks;
                 }
             }
         }

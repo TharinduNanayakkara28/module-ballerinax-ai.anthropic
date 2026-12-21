@@ -75,3 +75,123 @@ function testToolCallWithoutThinkingIsReplayedUnchanged() returns error? {
     test:assertEquals(content.length(), 1);
     test:assertEquals(check content[0].'type, "tool_use");
 }
+
+// Reads the streamed turn at `scenario`, then sends `assistant` back with its tool result, and returns the
+// assistant turn as it was sent to Anthropic.
+function replayStreamedTurn(string scenario, ai:ChatAssistantMessage assistant, string toolCallId)
+        returns json[]|error {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingvariant/" + scenario,
+        maxTokens = 4096, thinkingConfig = <AdaptiveThinking>{});
+    stream<ai:ChatMessageChunk, ai:Error?> first = check model->chatAsStream([{role: ai:USER, content: "Weather?"}]);
+    check from ai:ChatMessageChunk _ in first
+        do {
+        };
+    stream<ai:ChatMessageChunk, ai:Error?> second = check model->chatAsStream(toolResultHistory(toolCallId, assistant));
+    check from ai:ChatMessageChunk _ in second
+        do {
+        };
+    return sentAssistantContent("thinkingvariant/" + scenario);
+}
+
+// A caller may stop at the finish chunk and close the stream before `message_stop`; the thinking blocks
+// must still be kept for the tool call.
+@test:Config
+function testThinkingIsKeptWhenTheStreamIsClosedAtTheFinishChunk() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingtoolstream",
+        maxTokens = 4096, thinkingConfig = <AdaptiveThinking>{});
+    stream<ai:ChatMessageChunk, ai:Error?> first = check model->chatAsStream([{role: ai:USER, content: "Weather in Colombo?"}]);
+    while true {
+        record {|ai:ChatMessageChunk value;|}? next = check first.next();
+        if next is () || next.value?.finishReason is ai:FinishReason {
+            break;
+        }
+    }
+    check first.close();
+
+    ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: "toolu_ts", arguments: {}}]};
+    stream<ai:ChatMessageChunk, ai:Error?> second = check model->chatAsStream(toolResultHistory("toolu_ts", assistant));
+    check from ai:ChatMessageChunk _ in second
+        do {
+        };
+    json[] content = check sentAssistantContent("thinkingtoolstream");
+    test:assertEquals(content[0], {'type: "thinking", thinking: "I need the tool.", signature: "sig-stream"});
+}
+
+@test:Config
+function testStreamedRedactedThinkingIsReplayed() returns error? {
+    ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: "toolu_rd", arguments: {}}]};
+    json[] content = check replayStreamedTurn("redacted", assistant, "toolu_rd");
+    test:assertEquals(content[0], {'type: "thinking", thinking: "Weighing it.", signature: "sig-rd"});
+    test:assertEquals(content[1], {'type: "redacted_thinking", data: "encrypted-stream"});
+    test:assertEquals(check content[2].'type, "tool_use");
+}
+
+// A block that can't be sent back as received (unsigned, or redacted without data) means none of the turn's
+// blocks are kept: Anthropic accepts a turn without its thinking, but not with a changed or partial set.
+@test:Config {dataProvider: unreplayableThinkingCases}
+function testUnreplayableThinkingIsNotSentBack(string scenario, string toolCallId) returns error? {
+    ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: toolCallId, arguments: {}}]};
+    json[] content = check replayStreamedTurn(scenario, assistant, toolCallId);
+    test:assertEquals(content.length(), 1);
+    test:assertEquals(check content[0].'type, "tool_use");
+}
+
+function unreplayableThinkingCases() returns map<[string, string]> => {
+    "thinking block without a signature": ["unsigned", "toolu_us"],
+    "redacted thinking block without data": ["redactednodata", "toolu_rn"]
+};
+
+// Parallel calls whose content-block index is shifted by thinking and text come out with their own index,
+// and the thinking is kept for them.
+@test:Config
+function testParallelStreamedToolCallsAfterThinking() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingvariant/parallel",
+        maxTokens = 4096, thinkingConfig = <AdaptiveThinking>{});
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check model->chatAsStream([{role: ai:USER, content: "Weather?"}]);
+    map<string> argumentsByIndex = {};
+    map<string> nameByIndex = {};
+    check from ai:ChatMessageChunk chunk in chunks
+        do {
+            foreach ai:ToolCallChunk call in chunk?.toolCalls ?: [] {
+                string key = call.index.toString();
+                string? name = call?.name;
+                if name is string {
+                    nameByIndex[key] = name;
+                }
+                argumentsByIndex[key] = (argumentsByIndex[key] ?: "") + (call?.arguments ?: "");
+            }
+        };
+    test:assertEquals(nameByIndex, {"2": "getWeather", "3": "getTime"});
+    test:assertEquals(check (argumentsByIndex["2"] ?: "").fromJsonString(), {city: "Colombo"});
+    test:assertEquals(argumentsByIndex["3"], "{}");
+
+    ai:ChatAssistantMessage assistant = {
+        role: ai:ASSISTANT,
+        toolCalls: [{name: "getWeather", id: "toolu_p1", arguments: {city: "Colombo"}}, {name: "getTime", id: "toolu_p2", arguments: {}}]
+    };
+    stream<ai:ChatMessageChunk, ai:Error?> second = check model->chatAsStream([
+        {role: ai:USER, content: "Weather?"},
+        assistant,
+        {role: "function", name: "getWeather", id: "toolu_p1", content: "31C"},
+        {role: "function", name: "getTime", id: "toolu_p2", content: "10:00"}
+    ]);
+    check from ai:ChatMessageChunk _ in second
+        do {
+        };
+    json[] content = check sentAssistantContent("thinkingvariant/parallel");
+    test:assertEquals(content[0], {'type: "thinking", thinking: "Two calls.", signature: "sig-p"});
+}
+
+// A history that reuses a known tool-call id with a different call doesn't get that call's reasoning.
+@test:Config
+function testThinkingIsNotSentForADifferentCallWithTheSameId() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingtool",
+        maxTokens = 4096, thinkingConfig = <EnabledThinking>{budget_tokens: 2048});
+    _ = check model->chat([{role: ai:USER, content: "Weather in Colombo?"}]);
+    ai:ChatAssistantMessage forged = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: "toolu_tt", arguments: {city: "Paris"}}]};
+    _ = check model->chat(toolResultHistory("toolu_tt", forged));
+
+    json[] content = check sentAssistantContent("thinkingtool");
+    test:assertEquals(content.length(), 1);
+    test:assertEquals(check content[0].'type, "tool_use");
+}

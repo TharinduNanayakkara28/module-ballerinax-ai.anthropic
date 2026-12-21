@@ -604,10 +604,11 @@ isolated function buildChunk(string? id, string? content = (), string? reasoning
 # Safely maps an Anthropic `stop_reason` onto the `ai:FinishReason` enum. The `ai` enum is
 # the OpenAI set, so Anthropic-specific reasons are folded: `stop_sequence` joins `end_turn`
 # as `stop`, `model_context_window_exceeded` joins `max_tokens` as `length`, and `refusal`
-# maps to `content_filter`. Returns `()` for absent or unrecognized values (e.g. `pause_turn`).
+# maps to `content_filter`. Any other reason (e.g. `pause_turn`) maps to `other`, so the final
+# chunk still reaches the caller; the raw value is recorded on the span. Returns `()` when absent.
 #
 # + stopReason - The stop reason from the wire `message_delta`
-# + return - The mapped `ai:FinishReason`, or `()` when absent/unrecognized
+# + return - The mapped `ai:FinishReason`, or `()` when absent
 isolated function mapFinishReason(string? stopReason) returns ai:FinishReason? {
     match stopReason {
         "end_turn"|"stop_sequence" => {
@@ -622,7 +623,10 @@ isolated function mapFinishReason(string? stopReason) returns ai:FinishReason? {
         "refusal" => {
             return ai:CONTENT_FILTER;
         }
+        () => {
+            return ();
+        }
     }
-    return ();
+    return ai:OTHER;
 }
 

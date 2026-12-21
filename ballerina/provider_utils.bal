@@ -428,7 +428,7 @@ isolated function createLlmErrorFromHttpError(error httpError) returns ai:Error 
     if httpError is http:ApplicationResponseError {
         http:Detail detail = httpError.detail();
         return error ai:LlmInvalidResponseError(
-            string `Anthropic API request failed with status ${detail.statusCode}: ${detail.body.toString()}`,
+            string `Anthropic API request failed with status ${detail.statusCode}: ${truncateForMessage(detail.body.toString())}`,
             httpError);
     }
     if httpError is http:ClientConnectorError|http:ResiliencyError|http:SslError {
