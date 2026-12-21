@@ -169,6 +169,44 @@ public isolated client class ModelProvider {
         applyThinkingConfig(requestPayload, self.thinkingConfig, self.temperature);
     }
 
+    # Returns the extended-thinking settings for a request with the given history.
+    #
+    # With thinking on, Anthropic requires the last assistant turn of a tool-use loop to start with the thinking
+    # blocks that led to its tool calls, and rejects the request with a 400 otherwise. Those blocks come from the
+    # in-memory `ThinkingStore`, so they are missing when the process restarted, the previous turn went through
+    # another `ModelProvider`, the entry was evicted, or a block could not be kept (an unsigned thinking block, or a
+    # redacted one without data). Such a request is sent with thinking off instead, so the tool loop can go on.
+    #
+    # + messages - The request's history
+    # + return - The configured settings, or `()` when thinking must be off for this request
+    private isolated function thinkingFor(ai:ChatMessage[]|ai:ChatUserMessage messages)
+            returns (readonly & ThinkingConfig)? {
+        (readonly & ThinkingConfig)? thinkingConfig = self.thinkingConfig;
+        if thinkingConfig !is EnabledThinking|AdaptiveThinking || messages is ai:ChatUserMessage {
+            return thinkingConfig;
+        }
+        int i = messages.length() - 1;
+        while i >= 0 {
+            ai:ChatMessage message = messages[i];
+            i -= 1;
+            if message !is ai:ChatAssistantMessage {
+                continue;
+            }
+            ai:FunctionCall[]? toolCalls = message.toolCalls;
+            if toolCalls is () || toolCalls.length() == 0 || toolCalls.some(toolCall => toolCall.id is ()) {
+                // Not a tool-use turn, so no thinking blocks are required for it.
+                return thinkingConfig;
+            }
+            if self.thinkingStore.get(toolCalls) is () {
+                log:printWarn("The thinking blocks of the last tool-use turn are not available, so this request is " +
+                    "sent without extended thinking");
+                return ();
+            }
+            return thinkingConfig;
+        }
+        return thinkingConfig;
+    }
+
     # Uses Anthropic API to generate a response
     # + messages - List of chat messages or a user message
     # + tools - Tool definitions to be used for the tool call
@@ -196,12 +234,13 @@ public isolated client class ModelProvider {
             max_tokens: self.maxTokens,
             messages: anthropicMessages
         };
-        self.applyThinkingConfig(requestPayload);
+        (readonly & ThinkingConfig)? thinkingConfig = self.thinkingFor(messages);
+        applyThinkingConfig(requestPayload, thinkingConfig, self.temperature);
 
         // `applyThinkingConfig` has already decided whether `temperature` is sent: Anthropic rejects
         // any value but 1 while extended thinking is on, so the span records it only when it was sent.
         decimal? temperature = self.temperature;
-        if temperature is decimal && self.thinkingConfig !is EnabledThinking|AdaptiveThinking {
+        if temperature is decimal && thinkingConfig !is EnabledThinking|AdaptiveThinking {
             span.addTemperature(temperature);
         }
 
@@ -270,7 +309,7 @@ public isolated client class ModelProvider {
         json|ai:Error inputMessages = convertMessageToJson(messages);
         AnthropicMessage[]|ai:Error anthropicMessages = self.mapToAnthropicMessages(messages);
         map<json>|ai:Error requestPayload = anthropicMessages is ai:Error
-            ? anthropicMessages : self.buildChatStreamRequest(anthropicMessages, tools, stop);
+            ? anthropicMessages : self.buildChatStreamRequest(anthropicMessages, tools, stop, self.thinkingFor(messages));
         // The span stays open while the stream is read, so it is started on a separate strand. Started on the
         // caller's strand, it would still be that strand's current span when this method returns, and the
         // caller's later spans would be nested under it.
@@ -282,14 +321,15 @@ public isolated client class ModelProvider {
 
     // Builds the request body of a streamed chat.
     private isolated function buildChatStreamRequest(AnthropicMessage[] anthropicMessages,
-            ai:ChatCompletionFunctions[] tools, string? stop) returns map<json> {
+            ai:ChatCompletionFunctions[] tools, string? stop, (readonly & ThinkingConfig)? thinkingConfig)
+            returns map<json> {
         map<json> requestPayload = {
             model: self.modelType,
             max_tokens: self.maxTokens,
             messages: anthropicMessages,
             'stream: true
         };
-        self.applyThinkingConfig(requestPayload);
+        applyThinkingConfig(requestPayload, thinkingConfig, self.temperature);
         if stop is string {
             requestPayload["stop_sequences"] = [stop];
         }
@@ -305,13 +345,18 @@ public isolated client class ModelProvider {
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
         observe:ChatSpan span = observe:createChatSpan(self.modelType);
         span.addProvider("anthropic");
-        self.recordTemperature(span);
         if inputMessages !is () {
             span.addInputMessages(inputMessages);
         }
         if requestPayload is ai:Error {
+            self.recordTemperature(span);
             span.close(requestPayload);
             return requestPayload;
+        }
+        // Recorded from the request itself: it carries `temperature` only when thinking is off for it.
+        json temperature = requestPayload["temperature"];
+        if temperature is decimal {
+            span.addTemperature(temperature);
         }
         if stop is string {
             span.addStopSequence(stop);
@@ -446,7 +491,9 @@ public isolated client class ModelProvider {
                 }
             }
         }
-        if thinkingComplete {
+        // As on the streaming path, nothing is stored when a block can't be sent back as it was received (an
+        // unsigned thinking block, from a gateway on a custom `serviceUrl` for example).
+        if thinkingComplete && isReplayable(thinking) {
             self.thinkingStore.put(from ai:FunctionCall call in toolCalls
                 let string? callId = call.id
                 where callId is string
@@ -812,8 +859,8 @@ class AnthropicChunkIterator {
     }
 
     // Stores this response's thinking blocks with its tool calls, once. Nothing is stored when a block can't be
-    // sent back as it was received: Anthropic accepts a turn without its thinking blocks, but rejects one with
-    // only some of them, or with a block that is changed or unsigned.
+    // sent back as it was received, as Anthropic rejects a turn with only some of its blocks, or with a block that
+    // is changed or unsigned. A turn whose blocks are not stored is handled by `ModelProvider.thinkingFor`.
     private isolated function storeThinking() {
         if self.thinkingStored {
             return;
@@ -1217,10 +1264,11 @@ const MAX_STORED_TOOL_CALLS = 1000;
 # most recent `MAX_STORED_TOOL_CALLS` calls of this provider instance.
 #
 # A turn whose blocks are not here (it was evicted, or made through another instance, for example
-# before a restart) is sent without them. Anthropic accepts a turn with all of its thinking blocks
-# dropped, and the model loses only that reasoning. A turn is never sent with some of its blocks, which
-# Anthropic rejects. Eviction removes the oldest calls first, so a conversation loses its earliest
-# turns' blocks first, which keeps the blocks of its later turns valid.
+# before a restart) is sent without them. Anthropic accepts that for an earlier turn, but requires the
+# last tool-use turn to start with its blocks while thinking is on, so a request whose last tool-use turn
+# has none is sent with thinking off (see `ModelProvider.thinkingFor`). A turn is never sent with some of
+# its blocks, which Anthropic rejects. Eviction removes the oldest calls first, so a conversation loses its
+# earliest turns' blocks first, which keeps the blocks of its later turns valid.
 isolated class ThinkingStore {
     private final map<readonly & StoredThinking> byToolCall = {};
     private final string[] oldestFirst = [];

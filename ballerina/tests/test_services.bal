@@ -340,6 +340,24 @@ service /configtest on new http:Listener(9093) {
         };
     }
 
+    // A non-streamed thinking turn whose thinking block has no signature, as a gateway may return it.
+    resource function post thinkingunsigned/messages(map<json> payload) returns AnthropicApiResponse {
+        capturePayload("thinkingunsigned", payload);
+        return {
+            id: "msg_tu",
+            'type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-5",
+            content: [
+                {'type: "thinking", thinking: "No signature here."},
+                {'type: "tool_use", id: "toolu_tu", name: "getWeather", input: {city: "Colombo"}}
+            ],
+            stop_reason: "tool_use",
+            stop_sequence: (),
+            usage: {input_tokens: 1, output_tokens: 1}
+        };
+    }
+
     // The same thinking turn, streamed: the signature arrives in its own delta.
     resource function post thinkingtoolstream/messages(map<json> payload, http:Caller caller) returns error? {
         capturePayload("thinkingtoolstream", payload);

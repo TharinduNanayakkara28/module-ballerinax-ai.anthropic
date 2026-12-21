@@ -127,7 +127,7 @@ function testStreamedRedactedThinkingIsReplayed() returns error? {
 }
 
 // A block that can't be sent back as received (unsigned, or redacted without data) means none of the turn's
-// blocks are kept: Anthropic accepts a turn without its thinking, but not with a changed or partial set.
+// blocks are kept, as Anthropic rejects a changed or partial set; the request then goes without thinking.
 @test:Config {dataProvider: unreplayableThinkingCases}
 function testUnreplayableThinkingIsNotSentBack(string scenario, string toolCallId) returns error? {
     ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: toolCallId, arguments: {}}]};
@@ -194,4 +194,64 @@ function testThinkingIsNotSentForADifferentCallWithTheSameId() returns error? {
     json[] content = check sentAssistantContent("thinkingtool");
     test:assertEquals(content.length(), 1);
     test:assertEquals(check content[0].'type, "tool_use");
+}
+
+// With thinking on, Anthropic rejects a request whose last tool-use turn has no thinking blocks. When they are not
+// available (another provider made the turn, a restart, or an eviction), the request is sent with thinking off.
+@test:Config
+function testChatWithoutTheLastTurnsThinkingIsSentWithThinkingOff() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingtool",
+        maxTokens = 4096, temperature = 0.3d, thinkingConfig = <EnabledThinking>{budget_tokens: 2048});
+    ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: "toolu_elsewhere", arguments: {}}]};
+    _ = check model->chat(toolResultHistory("toolu_elsewhere", assistant));
+
+    map<json> payload = check getCapturedPayload("thinkingtool").ensureType();
+    test:assertFalse(payload.hasKey("thinking"), "the request must go without thinking");
+    // With thinking off, the configured temperature is sent again.
+    test:assertEquals(payload["temperature"], 0.3d);
+    json[] content = check sentAssistantContent("thinkingtool");
+    test:assertEquals(content.length(), 1);
+    test:assertEquals(check content[0].'type, "tool_use");
+}
+
+@test:Config
+function testChatAsStreamWithoutTheLastTurnsThinkingIsSentWithThinkingOff() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingtoolstream",
+        maxTokens = 4096, thinkingConfig = <AdaptiveThinking>{});
+    ai:ChatAssistantMessage assistant = {role: ai:ASSISTANT, toolCalls: [{name: "getWeather", id: "toolu_elsewhere_s", arguments: {}}]};
+    stream<ai:ChatMessageChunk, ai:Error?> chunks = check model->chatAsStream(toolResultHistory("toolu_elsewhere_s", assistant));
+    check from ai:ChatMessageChunk _ in chunks
+        do {
+        };
+    map<json> payload = check getCapturedPayload("thinkingtoolstream").ensureType();
+    test:assertFalse(payload.hasKey("thinking"), "the request must go without thinking");
+}
+
+// Thinking stays on when the last assistant turn made no tool call: only a tool-use turn needs its blocks.
+@test:Config
+function testThinkingStaysOnWhenTheLastTurnHasNoToolCall() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingtool",
+        maxTokens = 4096, thinkingConfig = <EnabledThinking>{budget_tokens: 2048});
+    _ = check model->chat([
+        {role: ai:USER, content: "Hi"},
+        {role: ai:ASSISTANT, content: "Hello! How can I help?"},
+        {role: ai:USER, content: "Weather in Colombo?"}
+    ]);
+    map<json> payload = check getCapturedPayload("thinkingtool").ensureType();
+    test:assertTrue(payload.hasKey("thinking"));
+}
+
+// On the non-streaming path too, a thinking block without a signature is not kept: sending it back would be rejected.
+@test:Config
+function testUnsignedThinkingFromChatIsNotSentBack() returns error? {
+    ModelProvider model = check new (API_KEY, CLAUDE_SONNET_4_5, CONFIG_TEST_SERVICE_URL + "/thinkingunsigned",
+        maxTokens = 4096, thinkingConfig = <EnabledThinking>{budget_tokens: 2048});
+    ai:ChatAssistantMessage assistant = check model->chat([{role: ai:USER, content: "Weather in Colombo?"}]);
+    _ = check model->chat(toolResultHistory("toolu_tu", assistant));
+
+    json[] content = check sentAssistantContent("thinkingunsigned");
+    test:assertEquals(content.length(), 1);
+    test:assertEquals(check content[0].'type, "tool_use");
+    map<json> payload = check getCapturedPayload("thinkingunsigned").ensureType();
+    test:assertFalse(payload.hasKey("thinking"), "the request must go without thinking");
 }
